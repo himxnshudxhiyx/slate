@@ -1,6 +1,18 @@
-# Slate
+<p align="center">
+  <img src="docs/icon.png" width="120" alt="Slate app icon">
+</p>
 
-A macOS task manager for one developer working on one project.
+<h1 align="center">Slate</h1>
+
+<p align="center">
+  A macOS task manager for one developer working on one project.
+</p>
+
+<p align="center">
+  <img alt="platform" src="https://img.shields.io/badge/macOS-14%2B-black">
+  <img alt="swift" src="https://img.shields.io/badge/Swift-6-orange">
+  <img alt="tests" src="https://img.shields.io/badge/tests-83%20passing-brightgreen">
+</p>
 
 No workspaces to switch, no projects to pick, no assignee dropdown you fill in
 for yourself. Just your day — plus an OpenProject connection for the work that
@@ -184,6 +196,11 @@ Sources/Slate/
   Support/                theme, typography, palette, formatters
   Views/                  one file per section
 Tests/SlateTests/         83 tests
+Resources/Fonts/          Poppins + its OFL licence
+tools/
+  MakeIcon.swift          draws the app icon — also the source of docs/icon.png
+  setup-signing.sh        stable signing identity, to stop Keychain re-prompts
+docs/icon.png             regenerate: swift tools/MakeIcon.swift <dir>
 ```
 
 ### Conventions worth knowing
