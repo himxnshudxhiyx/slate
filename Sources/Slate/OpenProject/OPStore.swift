@@ -31,6 +31,10 @@ final class OPStore {
         }
     }
 
+    /// Ids already asked for their children on demand, so a real leaf doesn't
+    /// cost a round trip on every tap.
+    private var probed: Set<Int> = []
+
     private enum Keys { static let rootID = "op.rootID" }
     private let maxDepth = 12
 
@@ -44,6 +48,7 @@ final class OPStore {
         packages = []
         relations = []
         relatedPackages = []
+        probed = []
         lastSync = nil
         loadError = nil
     }
@@ -68,21 +73,8 @@ final class OPStore {
             status = "Fetching #\(rootID)…"
             let rootPackage = try await client.workPackage(id: rootID)
 
-            // Walk down a level at a time — one request per level, not per node.
-            var collected = [rootPackage]
             var seen: Set<Int> = [rootPackage.id]
-            var frontier = [rootPackage.id]
-            var depth = 0
-
-            while !frontier.isEmpty && depth < maxDepth {
-                status = "Loading level \(depth + 1) (\(collected.count) so far)…"
-                let children = try await client.children(ofAny: frontier)
-                let fresh = children.filter { seen.insert($0.id).inserted }
-                if fresh.isEmpty { break }
-                collected.append(contentsOf: fresh)
-                frontier = fresh.map(\.id)
-                depth += 1
-            }
+            let collected = [rootPackage] + (try await walkDown(from: [rootPackage.id], seen: &seen, client: client))
 
             // Then the relations on everything we found, batched.
             status = "Loading relations…"
@@ -100,14 +92,80 @@ final class OPStore {
                 outside = (try? await client.workPackages(ids: Array(counterparts))) ?? []
             }
 
+            // Bugs are usually filed as children of the task they were found in,
+            // so linked tasks need their own subtrees for the board's bug list.
+            var below: [OPWorkPackage] = []
+            if !outside.isEmpty {
+                status = "Loading sub-tasks and bugs of linked items…"
+                seen.formUnion(outside.map(\.id))
+                below = (try? await walkDown(from: outside.map(\.id), seen: &seen, client: client)) ?? []
+            }
+
             root = rootPackage
-            packages = collected
+            packages = collected + below
             relations = found
             relatedPackages = outside
+            probed = []
             lastSync = Date()
         } catch {
             loadError = error.localizedDescription
         }
+    }
+
+    /// Walks down a level at a time — one request per level, not per node.
+    private func walkDown(from ids: [Int], seen: inout Set<Int>, client: OPClient) async throws -> [OPWorkPackage] {
+        var collected: [OPWorkPackage] = []
+        var frontier = ids
+        var depth = 0
+
+        while !frontier.isEmpty && depth < maxDepth {
+            if isLoading { status = "Loading level \(depth + 1) (\(collected.count + 1) so far)…" }
+            let children = try await client.children(ofAny: frontier)
+            let fresh = children.filter { seen.insert($0.id).inserted }
+            if fresh.isEmpty { break }
+            collected.append(contentsOf: fresh)
+            frontier = fresh.map(\.id)
+            depth += 1
+        }
+        return collected
+    }
+
+    /// Makes sure whatever sits below `id` is loaded, and reports whether there
+    /// is anything to drill into.
+    ///
+    /// The initial walk only follows the hierarchy from the root, so a linked
+    /// task arrives without its own sub-tasks — tapping it used to open its
+    /// details instead of showing them. This fetches that subtree on demand
+    /// (plus the relations on it, for the linked-items toggle).
+    func loadDrilldown(for id: Int) async -> Bool {
+        if hasDrilldown(id) { return true }
+        guard !probed.contains(id), let client = OPConnection.shared.client else { return false }
+        probed.insert(id)
+
+        do {
+            var seen = Set(byID.keys)
+            let found = try await walkDown(from: [id], seen: &seen, client: client)
+            guard !found.isEmpty else { return false }
+
+            let knownRelations = Set(relations.map(\.id))
+            let links = ((try? await client.relations(involving: found.map(\.id))) ?? [])
+                .filter { !knownRelations.contains($0.id) }
+
+            let counterparts = Set(links.flatMap { [$0.fromID, $0.toID] }.compactMap { $0 })
+                .subtracting(seen)
+            let outside = counterparts.isEmpty
+                ? []
+                : ((try? await client.workPackages(ids: Array(counterparts))) ?? [])
+
+            packages.append(contentsOf: found)
+            relations.append(contentsOf: links)
+            relatedPackages.append(contentsOf: outside)
+        } catch {
+            // Let the next tap try again rather than remembering a network blip as "no children".
+            probed.remove(id)
+            return false
+        }
+        return hasDrilldown(id)
     }
 
     /// Re-reads a single node after a write, so `lockVersion` and status stay honest.
@@ -198,6 +256,24 @@ final class OPStore {
         for package in subtree {
             for item in relatedLinks(for: package.id) where seen.insert(item.package.id).inserted {
                 result.append(item.package)
+            }
+        }
+        return result
+    }
+
+    /// Every bug on the board, plus every bug filed below something on it, at
+    /// any depth. Ordered depth-first so a task's bugs sit together.
+    func bugs(in items: [OPWorkPackage]) -> [OPWorkPackage] {
+        let children = childrenByParent
+        var seen: Set<Int> = []
+        var result: [OPWorkPackage] = []
+
+        for item in items {
+            var stack = [item]
+            while let next = stack.popLast() {
+                guard seen.insert(next.id).inserted else { continue }
+                if next.isBug { result.append(next) }
+                stack.append(contentsOf: (children[next.id] ?? []).reversed())
             }
         }
         return result

@@ -116,7 +116,11 @@ struct ProjectView: View {
     private var boardPane: some View {
         let focus = selected ?? store.root
         let items = focus.map { store.boardItems(for: $0.id, includeRelated: includeLinked) } ?? []
-        let columns = store.statusColumns(for: items)
+        // Bugs get their own column rather than being scattered across statuses.
+        let bugs = store.bugs(in: items)
+        let bugIDs = Set(bugs.map(\.id))
+        let work = items.filter { !bugIDs.contains($0.id) }
+        let columns = store.statusColumns(for: work)
 
         return VStack(alignment: .leading, spacing: 0) {
             PaneHeading(title: "Board", subtitle: "Everything in that structure, grouped by status") {
@@ -126,7 +130,7 @@ struct ProjectView: View {
                 .toggleStyle(.checkbox)
             }
 
-            scopeBar(focus: focus, count: items.count)
+            scopeBar(focus: focus, count: work.count, bugCount: bugs.count)
             Divider()
 
             if items.isEmpty {
@@ -138,8 +142,12 @@ struct ProjectView: View {
                     HStack(alignment: .top, spacing: 12) {
                         ForEach(columns, id: \.self) { column in
                             OPBoardColumn(status: column,
-                                        packages: items.filter { $0.statusName == column },
+                                        packages: work.filter { $0.statusName == column },
                                         selected: $selected)
+                        }
+                        if !bugs.isEmpty {
+                            OPBoardColumn(status: "Bugs", packages: bugs,
+                                          selected: $selected, isBugList: true)
                         }
                     }
                     .padding(Theme.gutter - 2)
@@ -149,11 +157,15 @@ struct ProjectView: View {
     }
 
     @ViewBuilder
-    private func scopeBar(focus: OPWorkPackage?, count: Int) -> some View {
+    private func scopeBar(focus: OPWorkPackage?, count: Int, bugCount: Int) -> some View {
         if let focus {
             HStack(spacing: 6) {
                 Text("Showing").font(.app(11.5)).foregroundStyle(.secondary)
                 Text("\(count) item\(count == 1 ? "" : "s")").font(.app(11.5, .semibold))
+                if bugCount > 0 {
+                    Text("and").font(.app(11.5)).foregroundStyle(.secondary)
+                    Text("\(bugCount) bug\(bugCount == 1 ? "" : "s")").font(.app(11.5, .semibold))
+                }
                 Text("under").font(.app(11.5)).foregroundStyle(.secondary)
                 OPTypeBadge(type: focus.typeName)
                 Text(focus.subject).font(.app(11.5, .medium)).lineLimit(1)
@@ -248,7 +260,8 @@ private struct TopBar: View {
 
     /// Plain English, not "15 in tree · 390 relations".
     private var summary: String {
-        let below = max(0, store.packages.count - 1)
+        // Counted from the root, so subtrees fetched on demand under linked items don't inflate it.
+        let below = store.root.map { store.descendants(of: $0.id, includingSelf: false).count } ?? 0
         let linked = store.relatedPackages.count
         var parts: [String] = []
         parts.append(below == 1 ? "1 item underneath" : "\(below) items underneath")
@@ -529,13 +542,17 @@ private struct OPBoardColumn: View {
     let status: String
     let packages: [OPWorkPackage]
     @Binding var selected: OPWorkPackage?
+    /// Not a status: cards show their own status and the task they belong to.
+    var isBugList = false
 
     @Environment(\.openWorkPackage) private var openWorkPackage
+    @State private var probing: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Circle().fill(OPTint.forStatus(status)).frame(width: 8, height: 8)
+                Circle().fill(isBugList ? OPTint.forType("Bug") : OPTint.forStatus(status))
+                    .frame(width: 8, height: 8)
                 Text(status).font(.app(12, .semibold))
                 Text("\(packages.count)")
                     .font(.app(10, .medium))
@@ -549,14 +566,12 @@ private struct OPBoardColumn: View {
             ScrollView {
                 LazyVStack(spacing: 5) {
                     ForEach(packages) { package in
-                        OPBoardCard(package: package, isSelected: selected?.id == package.id)
-                            .onTapGesture {
-                                if OPStore.shared.hasDrilldown(package.id) {
-                                    selected = package
-                                } else {
-                                    openWorkPackage(package.id)
-                                }
-                            }
+                        OPBoardCard(package: package,
+                                    isSelected: selected?.id == package.id,
+                                    isLoading: probing == package.id,
+                                    showsStatus: isBugList,
+                                    context: isBugList ? parentTitle(of: package) : nil)
+                            .onTapGesture { drillOrOpen(package) }
                     }
                 }
                 .padding(.bottom, 30)
@@ -568,11 +583,37 @@ private struct OPBoardColumn: View {
         .padding(Theme.cardPadding)
         .background(.quaternary.opacity(0.38), in: RoundedRectangle(cornerRadius: 12))
     }
+
+    /// Shows the card's children on the board, fetching them first if the
+    /// initial load never reached them; a true leaf opens its details.
+    private func drillOrOpen(_ package: OPWorkPackage) {
+        let store = OPStore.shared
+        if store.hasDrilldown(package.id) {
+            selected = package
+            return
+        }
+        guard probing == nil else { return }
+        probing = package.id
+        Task {
+            let hasChildren = await store.loadDrilldown(for: package.id)
+            probing = nil
+            if hasChildren { selected = package } else { openWorkPackage(package.id) }
+        }
+    }
+
+    private func parentTitle(of package: OPWorkPackage) -> String? {
+        guard let parentID = package.parentID else { return nil }
+        return OPStore.shared.package(parentID)?.subject ?? package.links.parent?.title
+    }
 }
 
 private struct OPBoardCard: View {
     let package: OPWorkPackage
     let isSelected: Bool
+    var isLoading = false
+    var showsStatus = false
+    /// A line under the subject — the parent task, in the bug list.
+    var context: String?
 
     @Environment(\.openWorkPackage) private var openWorkPackage
     @State private var hovering = false
@@ -581,7 +622,9 @@ private struct OPBoardCard: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
                 OPTypeBadge(type: package.typeName)
+                if showsStatus { OPStatusPill(status: package.statusName) }
                 Spacer()
+                if isLoading { ProgressView().controlSize(.mini) }
                 Text("#\(package.id)")
                     .font(.app(9.5).monospacedDigit())
                     .foregroundStyle(.tertiary)
@@ -595,6 +638,14 @@ private struct OPBoardCard: View {
                 .lineLimit(3)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let context {
+                Label(context, systemImage: "arrow.turn.down.right")
+                    .font(.app(10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(context)
+            }
 
             HStack(spacing: 5) {
                 if let assignee = package.assigneeName {
