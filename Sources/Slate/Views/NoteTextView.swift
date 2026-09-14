@@ -34,7 +34,8 @@ struct NoteTextView: NSViewRepresentable {
         guard let textView = scroll.documentView as? NSTextView else { return }
         context.coordinator.parent = self
 
-        if textView.string != text {
+        // Skip our own edit coming back normalised — see `Coordinator.echoed`.
+        if textView.string != text && text != context.coordinator.echoed {
             let selected = textView.selectedRange()
             textView.string = text
             textView.setSelectedRange(NSRange(location: min(selected.location, text.utf16.count), length: 0))
@@ -45,11 +46,18 @@ struct NoteTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: NoteTextView
 
+        /// What the binding handed back after our last edit. `Note` stores a
+        /// title and body, so "Title⏎" comes back as "Title" — there's no body
+        /// yet for the newline to live in. Writing that back into the view ate
+        /// every Return on the title line, so you could never reach the body.
+        var echoed: String?
+
         init(_ parent: NoteTextView) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             parent.text = textView.string
+            echoed = parent.text
             style(textView, accent: parent.accent)
         }
 
