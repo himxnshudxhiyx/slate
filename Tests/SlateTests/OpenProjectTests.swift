@@ -200,6 +200,19 @@ final class OPDrilldownTests: XCTestCase {
         XCTAssertFalse(isDrilldown(children: 0, relations: 0))
     }
 
+    /// The board's bug column matches types loosely, like OPTint does.
+    func testRecognisesBugTypesLoosely() throws {
+        func package(type: String) throws -> OPWorkPackage {
+            try JSONDecoder().decode(OPWorkPackage.self, from: Data("""
+            {"id": 1, "subject": "x", "lockVersion": 0,
+             "_links": {"type": {"href": "/api/v3/types/1", "title": "\(type)"}}}
+            """.utf8))
+        }
+        XCTAssertTrue(try package(type: "Bug").isBug)
+        XCTAssertTrue(try package(type: "UI bug").isBug)
+        XCTAssertFalse(try package(type: "Task").isBug)
+    }
+
     /// Mirrors OPStore.hasDrilldown without needing a live store.
     private func isDrilldown(children: Int, relations: Int) -> Bool {
         children > 0 || relations > 1

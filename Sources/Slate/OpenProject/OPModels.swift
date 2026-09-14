@@ -59,6 +59,8 @@ struct OPWorkPackage: Decodable, Identifiable, Hashable {
     var assigneeName: String? { links.assignee?.title }
     var parentID: Int? { links.parent?.id }
     var projectID: Int? { links.project?.id }
+    /// Instances name it "Bug", "UI Bug", "Bugfix"… so match loosely, like `OPTint`.
+    var isBug: Bool { typeName.lowercased().contains("bug") }
 
     /// OpenProject sends durations as ISO 8601 ("PT4H30M").
     var estimatedMinutes: Int? { estimatedTime.flatMap(OPDuration.minutes(from:)) }
