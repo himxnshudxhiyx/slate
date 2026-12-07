@@ -73,8 +73,4 @@ final class Sprint {
         guard end >= today else { return 0 }
         return (cal.dateComponents([.day], from: today, to: end).day ?? 0) + 1
     }
-
-    var dateRange: String {
-        "\(Fmt.due(startDate)) – \(Fmt.due(endDate))"
-    }
 }

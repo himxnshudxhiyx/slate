@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:slate}",
+            "name": "Debug Slate",
+            "target": "Slate",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug Slate"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:slate}",
+            "name": "Release Slate",
+            "target": "Slate",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release Slate"
+        }
+    ]
+}

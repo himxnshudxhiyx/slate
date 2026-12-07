@@ -4,6 +4,9 @@ import SwiftData
 @MainActor
 enum DataController {
     static let container: ModelContainer = {
+        // Slate is notes + calendar now, but the task models stay in the schema:
+        // dropping an entity once made lightweight migration wipe every row,
+        // notes included. Unused, they cost nothing and keep old data readable.
         let schema = Schema([TaskItem.self, Subtask.self, Person.self, Sprint.self, Note.self])
         let folder = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
