@@ -5,9 +5,9 @@
 #   ./build.sh --install            also copy to /Applications
 #   ./build.sh --clean --install    wipe every build artifact first, then do both
 #   ./build.sh --dmg                also package dist/Slate-<version>.dmg + .zip
-#   ./build.sh --reset-data         ALSO erase your tasks and settings
+#   ./build.sh --reset-data         ALSO erase your notes and settings
 #
-# --clean removes build output only. Your tasks live in
+# --clean removes build output only. Your notes live in
 # ~/Library/Application Support/Slate/ and are never touched by it.
 set -e
 cd "$(dirname "$0")"
@@ -28,7 +28,7 @@ DMG=$(has --dmg "$@" && echo 1 || echo 0)
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)
 
 if [ "$RESET" = "1" ] && [ "$(has --i-mean-it "$@" && echo 1 || echo 0)" != "1" ]; then
-    echo "✗ --reset-data erases your tasks, boards and settings."
+    echo "✗ --reset-data erases your notes and settings."
     echo "  Re-run with --reset-data --i-mean-it if that is what you want."
     exit 1
 fi
@@ -45,7 +45,7 @@ if [ "$RESET" = "1" ]; then
     fi
     rm -f "$DATA"/Slate.store "$DATA"/Slate.store-wal "$DATA"/Slate.store-shm
     defaults delete com.himanshu.slate 2>/dev/null || true
-    echo "▸ Erased tasks, boards and settings"
+    echo "▸ Erased notes and settings"
 fi
 
 if [ "$CLEAN" = "1" ]; then
@@ -72,8 +72,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/$CONFIG/Slate" "$APP/Contents/MacOS/Slate"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp build/Slate.icns "$APP/Contents/Resources/Slate.icns"
-# Poppins, registered via ATSApplicationFontsPath in Info.plist.
-# OFL.txt travels with the fonts — the licence requires it.
+# Figtree and Caprasimo, registered via ATSApplicationFontsPath in Info.plist.
+# The OFL texts travel with the fonts — the licence requires it.
 cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
 
 # A stable identity keeps the Keychain from re-prompting on every rebuild.
@@ -108,6 +108,9 @@ fi
 if [ "$INSTALL" = "1" ]; then
     rm -rf /Applications/Slate.app
     cp -R "$APP" /Applications/Slate.app
+    # Finder and the Dock cache icons by path; nudge them to re-read this one.
+    touch /Applications/Slate.app
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/Slate.app
     # Leave exactly one copy on disk, so there's no doubt which one you launched.
     rm -rf "$APP" build/Slate.icns
     echo "▸ Installed to /Applications/Slate.app"

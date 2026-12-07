@@ -11,3 +11,7 @@ dist/
 *.xcodeproj
 *.xcworkspace
 xcuserdata/
+
+# Windows (Tauri) build output
+windows/src-tauri/target/
+windows/src-tauri/gen/

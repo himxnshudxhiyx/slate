@@ -1,8 +1,19 @@
-// Renders Slate's app icon (a slate with a checked line) into an .iconset folder.
+// Renders Slate's app icon into an .iconset folder: the design's brand mark —
+// a Caprasimo "S" on a terracotta circle — on the cream Organic ground, with a
+// sage circle tucked behind it. Run from the repo root so it finds the font.
 import AppKit
+import CoreText
 
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "build/Slate.iconset"
 try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+
+let fontURL = URL(fileURLWithPath: "Resources/Fonts/Caprasimo-Regular.ttf")
+CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+
+func rgb(_ hex: UInt32) -> CGColor {
+    CGColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255,
+            blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+}
 
 func render(_ size: CGFloat) -> Data {
     let image = NSImage(size: NSSize(width: size, height: size))
@@ -12,47 +23,47 @@ func render(_ size: CGFloat) -> Data {
     let s = size
     let inset = s * 0.085
     let rect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-    let path = CGPath(roundedRect: rect, cornerWidth: s * 0.225, cornerHeight: s * 0.225, transform: nil)
+    let w = rect.width
 
+    // Ground: --color-bg warming into --color-surface, with a soft drop shadow.
     ctx.saveGState()
-    ctx.addPath(path)
-    ctx.clip()
-    let colors = [NSColor(srgbRed: 0.29, green: 0.47, blue: 0.98, alpha: 1).cgColor,
-                  NSColor(srgbRed: 0.42, green: 0.29, blue: 0.92, alpha: 1).cgColor] as CFArray
-    let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
-    ctx.drawLinearGradient(gradient, start: CGPoint(x: rect.minX, y: rect.maxY),
-                           end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.03,
+                  color: CGColor(srgbRed: 0.18, green: 0.17, blue: 0.15, alpha: 0.3))
+    ctx.addPath(CGPath(roundedRect: rect, cornerWidth: s * 0.225, cornerHeight: s * 0.225, transform: nil))
+    ctx.setFillColor(rgb(0xf5ead8))
+    ctx.fillPath()
     ctx.restoreGState()
 
-    // Three task lines; the top one is checked off.
-    let lineX = rect.minX + rect.width * 0.24
-    let lineW = rect.width * 0.46
-    let thickness = s * 0.052
-    for (i, alpha) in [0.98, 0.55, 0.32].enumerated() {
-        let y = rect.midY + rect.height * (0.16 - CGFloat(i) * 0.19)
-        let bar = CGRect(x: lineX, y: y, width: lineW * (i == 2 ? 0.65 : 1), height: thickness)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-        ctx.addPath(CGPath(roundedRect: bar, cornerWidth: thickness / 2, cornerHeight: thickness / 2, transform: nil))
-        ctx.fillPath()
+    ctx.saveGState()
+    ctx.addPath(CGPath(roundedRect: rect, cornerWidth: s * 0.225, cornerHeight: s * 0.225, transform: nil))
+    ctx.clip()
+    let ground = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                            colors: [rgb(0xf9f4ed), rgb(0xebddc5)] as CFArray, locations: [0, 1])!
+    ctx.drawLinearGradient(ground, start: CGPoint(x: rect.minX, y: rect.maxY),
+                           end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
 
-        let dotX = rect.minX + rect.width * 0.15
-        let dotR = s * 0.034
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(alpha).cgColor)
-        ctx.setLineWidth(s * 0.018)
-        ctx.strokeEllipse(in: CGRect(x: dotX - dotR, y: y + thickness / 2 - dotR, width: dotR * 2, height: dotR * 2))
-    }
+    // Sage circle, off to the lower right — asymmetric, the way the system likes it.
+    ctx.setFillColor(rgb(0xaebf92))
+    ctx.fillEllipse(in: CGRect(x: rect.minX + w * 0.52, y: rect.minY - w * 0.06, width: w * 0.56, height: w * 0.56))
+    ctx.restoreGState()
 
-    // Check mark over the first dot.
-    let cx = rect.minX + rect.width * 0.15
-    let cy = rect.midY + rect.height * 0.16 + thickness / 2
-    ctx.setStrokeColor(NSColor.white.cgColor)
-    ctx.setLineWidth(s * 0.026)
-    ctx.setLineCap(.round)
-    ctx.setLineJoin(.round)
-    ctx.move(to: CGPoint(x: cx - s * 0.022, y: cy))
-    ctx.addLine(to: CGPoint(x: cx - s * 0.004, y: cy - s * 0.018))
-    ctx.addLine(to: CGPoint(x: cx + s * 0.026, y: cy + s * 0.022))
-    ctx.strokePath()
+    // Terracotta mark.
+    let r = w * 0.31
+    let center = CGPoint(x: rect.midX - w * 0.04, y: rect.midY + w * 0.04)
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.01), blur: s * 0.025,
+                  color: CGColor(srgbRed: 0.25, green: 0.14, blue: 0.06, alpha: 0.28))
+    ctx.setFillColor(rgb(0xc67139))
+    ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+    ctx.restoreGState()
+
+    // The "S", centred on its ink rather than its line box.
+    let font = CTFontCreateWithName("Caprasimo-Regular" as CFString, r * 1.35, nil)
+    let text = NSAttributedString(string: "S", attributes: [.font: font, .foregroundColor: NSColor(cgColor: rgb(0xf5ead8))!])
+    let line = CTLineCreateWithAttributedString(text)
+    let ink = CTLineGetImageBounds(line, ctx)
+    ctx.textPosition = CGPoint(x: center.x - ink.midX, y: center.y - ink.midY)
+    CTLineDraw(line, ctx)
 
     image.unlockFocus()
 

@@ -1,367 +1,6 @@
 import XCTest
 import SwiftUI
-import SwiftData
 @testable import Slate
-
-@MainActor
-final class SlateTests: XCTestCase {
-
-    private func makeContext() throws -> ModelContext {
-        let schema = Schema([TaskItem.self, Subtask.self])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        return ModelContext(try ModelContainer(for: schema, configurations: [config]))
-    }
-
-    // MARK: - Quick parse
-
-    func testParsesEveryToken() {
-        let draft = QuickParse.parse("Fix token refresh #auth !p1 >today @tomorrow ~90m")
-        XCTAssertEqual(draft.title, "Fix token refresh")
-        XCTAssertEqual(draft.tags, ["auth"])
-        XCTAssertEqual(draft.priority, .urgent)
-        XCTAssertEqual(draft.status, .today)
-        XCTAssertTrue(draft.statusWasExplicit)
-        XCTAssertEqual(draft.estimateMinutes, 90)
-        XCTAssertTrue(Calendar.current.isDateInTomorrow(draft.dueDate!))
-    }
-
-    func testNumericHashStaysInTitle() {
-        let draft = QuickParse.parse("Review PR #412 from teammate")
-        XCTAssertEqual(draft.title, "Review PR #412 from teammate")
-        XCTAssertTrue(draft.tags.isEmpty)
-    }
-
-    func testUnknownTokensAreNotSwallowed() {
-        let draft = QuickParse.parse("Ship v2 >nowhere !nope ~later")
-        XCTAssertEqual(draft.title, "Ship v2 >nowhere !nope ~later")
-        XCTAssertFalse(draft.statusWasExplicit)
-    }
-
-    func testHourEstimate() {
-        XCTAssertEqual(QuickParse.parse("Task ~2h").estimateMinutes, 120)
-    }
-
-    // MARK: - Status lifecycle
-
-    func testCompletingStampsCompletedAt() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Ship it"), in: context)
-
-        TaskEngine.complete(task, in: context)
-
-        XCTAssertTrue(task.isDone)
-        XCTAssertNotNil(task.completedAt)
-    }
-
-    func testMovingBetweenStatuses() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Paused work"), in: context)
-
-        TaskEngine.move(task, to: .blocked, in: context)
-
-        XCTAssertEqual(task.status, .blocked)
-    }
-
-    func testReopeningClearsCompletion() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Done then not"), in: context)
-        TaskEngine.complete(task, in: context)
-        TaskEngine.reopen(task, in: context)
-
-        XCTAssertNil(task.completedAt)
-        XCTAssertEqual(task.status, .today)
-    }
-
-    func testMoveToDoneGoesThroughComplete() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Via move"), in: context)
-
-        TaskEngine.move(task, to: .done, in: context)
-
-        XCTAssertTrue(task.isDone)
-        XCTAssertNotNil(task.completedAt, "moving to Done must stamp the completion date")
-    }
-
-    // MARK: - Ordering
-
-    func testDroppingBeforeANeighbourOrdersAhead() throws {
-        let context = try makeContext()
-        let a = TaskEngine.create(QuickParse.parse("A >backlog"), in: context)
-        let b = TaskEngine.create(QuickParse.parse("B >backlog"), in: context)
-        let c = TaskEngine.create(QuickParse.parse("C >backlog"), in: context)
-
-        TaskEngine.move(c, to: .backlog, in: context, before: b)
-
-        let order = [a, b, c].sorted { $0.sortIndex < $1.sortIndex }.map(\.title)
-        XCTAssertEqual(order, ["A", "C", "B"])
-    }
-
-    // MARK: - Standup
-
-    func testStandupSplitsYesterdayTodayAndBlockers() throws {
-        let context = try makeContext()
-        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Date())!
-
-        let shipped = TaskEngine.create(QuickParse.parse("Shipped yesterday"), in: context)
-        shipped.status = .done
-        shipped.completedAt = yesterday
-
-        let planned = TaskEngine.create(QuickParse.parse("Today's work >today"), in: context)
-        let stuck = TaskEngine.create(QuickParse.parse("Waiting on API >blocked"), in: context)
-        stuck.blockedReason = "Backend contract not finalised"
-        TaskEngine.save(context)
-
-        let all = try context.fetch(FetchDescriptor<TaskItem>())
-        let report = StandupBuilder.report(tasks: all)
-
-        XCTAssertEqual(report.previous.map(\.title), ["Shipped yesterday"])
-        XCTAssertEqual(report.today.map(\.title), [planned.title])
-        XCTAssertEqual(report.blockers.map(\.title), [stuck.title])
-
-        let text = StandupBuilder.plainText(report)
-        XCTAssertTrue(text.contains("Yesterday:"))
-        XCTAssertTrue(text.contains("• Today's work"))
-        XCTAssertTrue(text.contains("Backend contract not finalised"))
-    }
-
-    func testStandupFallsBackWhenNothingHappened() throws {
-        let context = try makeContext()
-        let all = try context.fetch(FetchDescriptor<TaskItem>())
-        let text = StandupBuilder.plainText(StandupBuilder.report(tasks: all))
-
-        XCTAssertTrue(text.contains("Nothing completed"))
-        XCTAssertTrue(text.contains("Blockers:\n• None"))
-    }
-
-}
-
-// MARK: - Calendar grid
-
-final class CalendarGridTests: XCTestCase {
-
-    /// Mirrors CalendarView.gridDays: whole weeks covering the month, so the
-    /// grid never renders a ragged first or last row.
-    private func gridDays(for month: Date, calendar: Calendar) -> [Date] {
-        let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: month))!
-        let weekdayOfFirst = calendar.component(.weekday, from: monthStart)
-        let leading = (weekdayOfFirst - calendar.firstWeekday + 7) % 7
-        let gridStart = calendar.date(byAdding: .day, value: -leading, to: monthStart)!
-        let dayCount = calendar.range(of: .day, in: .month, for: monthStart)!.count
-        let cells = Int(ceil(Double(leading + dayCount) / 7.0)) * 7
-        return (0..<cells).compactMap { calendar.date(byAdding: .day, value: $0, to: gridStart) }
-    }
-
-    private func calendar(firstWeekday: Int) -> Calendar {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "UTC")!
-        cal.firstWeekday = firstWeekday
-        return cal
-    }
-
-    private func date(_ string: String, _ cal: Calendar) -> Date {
-        let f = DateFormatter()
-        f.calendar = cal
-        f.timeZone = cal.timeZone
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: string)!
-    }
-
-    func testGridIsAlwaysWholeWeeks() {
-        for weekStart in [1, 2] {                       // Sunday-first and Monday-first
-            let cal = calendar(firstWeekday: weekStart)
-            for month in ["2026-01-01", "2026-02-01", "2026-09-01", "2026-11-01"] {
-                let days = gridDays(for: date(month, cal), calendar: cal)
-                XCTAssertEqual(days.count % 7, 0, "\(month) firstWeekday \(weekStart) left a ragged row")
-            }
-        }
-    }
-
-    func testGridStartsOnTheWeekBoundary() {
-        for weekStart in [1, 2] {
-            let cal = calendar(firstWeekday: weekStart)
-            let days = gridDays(for: date("2026-09-01", cal), calendar: cal)
-            XCTAssertEqual(cal.component(.weekday, from: days[0]), weekStart)
-        }
-    }
-
-    func testGridCoversEveryDayOfTheMonth() {
-        let cal = calendar(firstWeekday: 2)
-        let monthStart = date("2026-09-01", cal)
-        let days = gridDays(for: monthStart, calendar: cal)
-        let inMonth = days.filter { cal.isDate($0, equalTo: monthStart, toGranularity: .month) }
-        XCTAssertEqual(inMonth.count, 30, "September has 30 days and all must appear")
-    }
-
-    /// February 2026 starts on a Sunday, so a Monday-first week needs a six-cell
-    /// leading run: 6 + 28 = 34, which rounds to five whole weeks, not six.
-    /// The case most likely to drop a day off either end.
-    func testHandlesAMonthStartingOnTheWeekEnd() {
-        let cal = calendar(firstWeekday: 2)
-        let monthStart = date("2026-02-01", cal)
-        let days = gridDays(for: monthStart, calendar: cal)
-        XCTAssertEqual(days.count, 35)
-        XCTAssertEqual(cal.component(.weekday, from: days[0]), 2, "grid must start on a Monday")
-        XCTAssertTrue(days.contains { cal.isDate($0, inSameDayAs: monthStart) })
-        XCTAssertTrue(days.contains { cal.isDate($0, inSameDayAs: date("2026-02-28", cal)) })
-    }
-}
-
-
-
-final class PaletteTests: XCTestCase {
-
-    func testATagKeepsItsColour() {
-        XCTAssertEqual(Palette.hue(for: "auth"), Palette.hue(for: "auth"))
-        XCTAssertEqual(Palette.hue(for: "auth"), Palette.hue(for: "AUTH"), "case shouldn't change the colour")
-    }
-
-    /// Colours come from a seeded hash, not insertion order, so adding a tag
-    /// must never recolour the ones already on screen.
-    func testAddingTagsDoesNotRecolourExistingOnes() {
-        let before = ["auth", "api", "ui"].map(Palette.hue(for:))
-        _ = Palette.hue(for: "billing")
-        XCTAssertEqual(["auth", "api", "ui"].map(Palette.hue(for:)), before)
-    }
-
-    func testDistinctTagsUsuallyDiffer() {
-        let hues = Set(["auth", "api", "ui", "billing", "reports"].map(Palette.hue(for:)))
-        XCTAssertGreaterThanOrEqual(hues.count, 4, "five common tags should not collapse into one colour")
-    }
-}
-
-
-
-
-
-
-
-// MARK: - Team & sprints
-
-@MainActor
-final class TeamSprintTests: XCTestCase {
-
-    private func makeContext() throws -> ModelContext {
-        let schema = Schema([TaskItem.self, Subtask.self, Person.self, Sprint.self])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        return ModelContext(try ModelContainer(for: schema, configurations: [config]))
-    }
-
-    // MARK: Capture syntax
-
-    func testCaptureParsesAssigneeAndSprint() {
-        let draft = QuickParse.parse("Ship invoice export +priya *sprint-12 !p1 #api")
-        XCTAssertEqual(draft.title, "Ship invoice export")
-        XCTAssertEqual(draft.assigneeName, "priya")
-        XCTAssertEqual(draft.sprintName, "sprint 12")
-        XCTAssertEqual(draft.priority, .urgent)
-        XCTAssertEqual(draft.tags, ["api"])
-    }
-
-    /// "+3" is a date offset, not a person — it must stay in the title.
-    func testNumericPlusIsNotAnAssignee() {
-        let draft = QuickParse.parse("Bump version +3 times")
-        XCTAssertNil(draft.assigneeName)
-        XCTAssertEqual(draft.title, "Bump version +3 times")
-    }
-
-    // MARK: Resolution
-
-    func testAssigneeIsMatchedCaseInsensitively() throws {
-        let context = try makeContext()
-        let existing = Person(name: "Priya Nair")
-        context.insert(existing)
-
-        let task = TaskEngine.create(QuickParse.parse("Task +priya-nair"), in: context)
-
-        XCTAssertIdentical(task.assignee, existing, "should reuse the person, not duplicate them")
-        XCTAssertEqual((try context.fetch(FetchDescriptor<Person>())).count, 1)
-    }
-
-    func testUnknownNameCreatesATeammate() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Task +shubham"), in: context)
-        XCTAssertEqual(task.assignee?.name, "Shubham")
-    }
-
-    func testSprintIsReusedAcrossTasks() throws {
-        let context = try makeContext()
-        let first = TaskEngine.create(QuickParse.parse("One *sprint-12"), in: context)
-        let second = TaskEngine.create(QuickParse.parse("Two *Sprint-12"), in: context)
-
-        XCTAssertIdentical(first.sprint, second.sprint)
-        XCTAssertEqual((try context.fetch(FetchDescriptor<Sprint>())).count, 1)
-    }
-
-    // MARK: People
-
-    func testInitials() {
-        XCTAssertEqual(Person(name: "Priya Nair").initials, "PN")
-        XCTAssertEqual(Person(name: "shubham").initials, "SH")
-        XCTAssertEqual(Person(name: "A B C").initials, "AB")
-    }
-
-    /// Removing someone must not take their work with them.
-    func testDeletingAPersonLeavesTheirTasks() throws {
-        let context = try makeContext()
-        let task = TaskEngine.create(QuickParse.parse("Keep me +priya"), in: context)
-        let person = try XCTUnwrap(task.assignee)
-
-        context.delete(person)
-        TaskEngine.save(context)
-
-        let remaining = try context.fetch(FetchDescriptor<TaskItem>())
-        XCTAssertEqual(remaining.count, 1)
-        XCTAssertNil(remaining[0].assignee, "the task should fall back to unassigned")
-    }
-
-    // MARK: Sprints
-
-    func testSprintDefaultsToATwoWeekWindow() {
-        let sprint = Sprint(name: "Sprint 12", start: Date())
-        let days = Calendar.current.dateComponents([.day], from: sprint.startDate, to: sprint.endDate).day
-        XCTAssertEqual(days, 13, "14 days inclusive")
-        XCTAssertTrue(sprint.isActive)
-        XCTAssertFalse(sprint.isFinished)
-    }
-
-    func testProgressCountsCompletion() throws {
-        let context = try makeContext()
-        let sprint = Sprint(name: "S")
-        context.insert(sprint)
-
-        let a = TaskEngine.create(QuickParse.parse("A"), in: context)
-        let b = TaskEngine.create(QuickParse.parse("B"), in: context)
-        a.sprint = sprint; b.sprint = sprint
-        TaskEngine.complete(a, in: context)
-
-        XCTAssertEqual(sprint.progress, 0.5, accuracy: 0.001)
-        XCTAssertEqual(sprint.openTasks.count, 1)
-    }
-
-    /// An empty sprint is 0% done, not 100% — dividing by zero would say
-    /// "complete" for a sprint nobody has planned yet.
-    func testEmptySprintIsZeroPercent() {
-        XCTAssertEqual(Sprint(name: "Empty").progress, 0)
-    }
-
-    func testFinishedSprintHasNoDaysRemaining() {
-        let past = Calendar.current.date(byAdding: .day, value: -30, to: Date())!
-        let sprint = Sprint(name: "Old", start: past)
-        XCTAssertTrue(sprint.isFinished)
-        XCTAssertEqual(sprint.daysRemaining, 0)
-    }
-
-    func testCurrentSprintPrefersTheActiveOne() throws {
-        let context = try makeContext()
-        let future = Calendar.current.date(byAdding: .day, value: 20, to: Date())!
-        context.insert(Sprint(name: "Next", start: future))
-        let active = Sprint(name: "Now", start: Date())
-        context.insert(active)
-        TaskEngine.save(context)
-
-        XCTAssertIdentical(TaskEngine.currentSprint(in: context), active)
-    }
-}
 
 // MARK: - Notes
 
@@ -370,345 +9,240 @@ final class NoteTests: XCTestCase {
     /// An untitled note borrows its first line, so the list doesn't show a
     /// column of "Untitled" while you're mid-thought.
     func testUntitledNoteBorrowsItsFirstLine() {
-        let note = Note(body: "Release checklist\n\n- freeze main\n- tag rc1")
-        XCTAssertEqual(note.displayTitle, "Release checklist")
-    }
-
-    func testExplicitTitleWins() {
-        let note = Note(title: "Sprint retro", body: "Release checklist\nmore")
-        XCTAssertEqual(note.displayTitle, "Sprint retro")
-    }
-
-    func testEmptyNoteFallsBackToAPlaceholder() {
+        XCTAssertEqual(Note(body: "Release checklist\n\n- freeze main").displayTitle, "Release checklist")
+        XCTAssertEqual(Note(title: "Sprint retro", body: "Release checklist").displayTitle, "Sprint retro")
         XCTAssertEqual(Note().displayTitle, "New note")
-        XCTAssertTrue(Note().isEmpty)
-        XCTAssertTrue(Note(body: "   \n  ").isEmpty)
     }
 
-    /// The borrowed first line must not also appear in the preview.
-    func testSnippetSkipsTheBorrowedTitleLine() {
-        let note = Note(body: "Release checklist\nfreeze main\ntag rc1")
-        XCTAssertFalse(note.snippet.contains("Release checklist"))
-        XCTAssertTrue(note.snippet.contains("freeze main"))
+    func testSnippetIsTheFirstLineWithWords() {
+        XCTAssertEqual(Note(title: "Agenda", body: "\n-\n- Lock scope\n- Freeze").snippet, "Lock scope")
+        XCTAssertEqual(Note(body: "Release checklist\nfreeze main").snippet, "freeze main", "the borrowed title isn't repeated")
+        XCTAssertEqual(Note(title: "Empty").snippet, "No additional text")
     }
 
-    func testSnippetKeepsEverythingWhenTitled() {
-        let note = Note(title: "Retro", body: "went well\nwent badly")
-        XCTAssertTrue(note.snippet.contains("went well"))
+    func testShareTextIsTitleThenBody() {
+        XCTAssertEqual(Note(title: "Agenda", body: "- scope\n- dates\n").shareText, "Agenda\n\n- scope\n- dates")
+        XCTAssertEqual(Note(title: "Just a title").shareText, "Just a title")
+        XCTAssertEqual(Note(body: "no title here").shareText, "no title here")
     }
 
-    func testSearchCoversTitleBodyAndTags() {
+    func testNewNotesStartInPersonal() {
+        XCTAssertEqual(Note().folder, "personal")
+    }
+
+    func testNewFoldersGetUniqueNames() {
+        XCTAssertEqual(SlateState.nextFolderName(after: ["All notes", "Meetings"]), "New folder")
+        XCTAssertEqual(SlateState.nextFolderName(after: ["New folder"]), "New folder 2")
+        XCTAssertEqual(SlateState.nextFolderName(after: ["New folder", "New folder 2"]), "New folder 3")
+    }
+
+    func testSearchCoversTitleAndBody() {
         let note = Note(title: "Release checklist", body: "freeze main before tagging")
-        note.tags = ["release"]
-
         XCTAssertTrue(note.matches(""))
         XCTAssertTrue(note.matches("CHECKLIST"))
         XCTAssertTrue(note.matches("freeze"))
-        XCTAssertTrue(note.matches("release"))
         XCTAssertFalse(note.matches("unrelated"))
     }
-
-    func testTouchMovesTheEditedTimestamp() {
-        let note = Note(title: "x")
-        let before = note.updatedAt
-        note.touch()
-        XCTAssertGreaterThanOrEqual(note.updatedAt, before)
-    }
 }
-
-// MARK: - Typography
 
 final class TypographyTests: XCTestCase {
 
-    /// Poppins ships one file per weight rather than as a variable font, so
-    /// SwiftUI's `.weight()` does nothing — the weight must select the face.
+    /// Figtree ships one file per weight, so the weight must select the face.
     func testWeightSelectsTheRightFace() {
-        XCTAssertEqual(Typography.face(for: .regular), "Poppins-Regular")
-        XCTAssertEqual(Typography.face(for: .medium), "Poppins-Medium")
-        XCTAssertEqual(Typography.face(for: .semibold), "Poppins-SemiBold")
-        XCTAssertEqual(Typography.face(for: .bold), "Poppins-Bold")
-        XCTAssertEqual(Typography.face(for: .heavy), "Poppins-Bold", "heavier weights fall back to Bold")
-        XCTAssertEqual(Typography.face(for: .light), "Poppins-Regular", "lighter weights fall back to Regular")
+        XCTAssertEqual(Typography.face(for: .regular), "Figtree-Regular")
+        XCTAssertEqual(Typography.face(for: .semibold), "Figtree-SemiBold")
+        XCTAssertEqual(Typography.face(for: .heavy), "Figtree-Bold")
+        XCTAssertEqual(Typography.face(for: .light), "Figtree-Regular")
     }
 }
 
-// MARK: - Export / import
+// MARK: - Lists
 
-@MainActor
-final class TransferTests: XCTestCase {
+final class ListContinuationTests: XCTestCase {
 
-    private func makeContext() throws -> ModelContext {
-        let schema = Schema([TaskItem.self, Subtask.self, Person.self, Sprint.self, Note.self])
-        return ModelContext(try ModelContainer(
-            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]))
+    private func next(_ line: String) -> ListContinuation.Action? { ListContinuation.onReturn(line)?.action }
+
+    func testNumbersCount() {
+        XCTAssertEqual(next("1. Buy milk"), .continueList("2. "))
+        XCTAssertEqual(next("9) step"), .continueList("10) "))
+        XCTAssertEqual(next("    3. nested"), .continueList("    4. "), "indent is kept")
     }
 
-    private func seed(_ context: ModelContext) {
-        let task = TaskEngine.create(QuickParse.parse("Ship export #api !p1 +priya *sprint-12"), in: context)
-        task.notes = "a long spec"
-        TaskEngine.addSubtask("write the encoder", to: task, in: context)
-
-        let note = Note(title: "Release checklist", body: "freeze main")
-        note.tags = ["release"]
-        note.isPinned = true
-        context.insert(note)
-        TaskEngine.save(context)
+    func testRomanNumeralsCount() {
+        XCTAssertEqual(next("i. one"), .continueList("ii. "))
+        XCTAssertEqual(next("iii. three"), .continueList("iv. "))
+        XCTAssertEqual(next("viii. eight"), .continueList("ix. "))
+        XCTAssertEqual(next("IX. nine"), .continueList("X. "), "capitals stay capital")
+        XCTAssertNil(next("iiii. four"), "not a numeral, so not a list")
     }
 
-    func testArchiveCapturesEverything() throws {
-        let context = try makeContext()
-        seed(context)
-
-        let archive = Transfer.archive(from: context)
-
-        XCTAssertEqual(archive.tasks.count, 1)
-        XCTAssertEqual(archive.notes.count, 1)
-        XCTAssertEqual(archive.people.count, 1)
-        XCTAssertEqual(archive.sprints.count, 1)
-        XCTAssertEqual(archive.tasks[0].assignee, "Priya")
-        XCTAssertEqual(archive.tasks[0].sprint, "Sprint 12")
-        XCTAssertEqual(archive.tasks[0].subtasks.count, 1)
-        XCTAssertEqual(archive.notes[0].tags, ["release"])
+    func testBulletsRepeat() {
+        XCTAssertEqual(next("- item"), .continueList("- "))
+        XCTAssertEqual(next("* item"), .continueList("* "))
+        XCTAssertEqual(next("• item"), .continueList("• "))
     }
 
-    func testRoundTripIntoAFreshStore() throws {
-        let source = try makeContext()
-        seed(source)
-        let data = try Transfer.encode(Transfer.archive(from: source))
-
-        let destination = try makeContext()
-        let result = Transfer.merge(try Transfer.decode(data), into: destination)
-
-        XCTAssertEqual(result.tasks, 1)
-        XCTAssertEqual(result.notes, 1)
-
-        let tasks = try destination.fetch(FetchDescriptor<TaskItem>())
-        XCTAssertEqual(tasks.count, 1)
-        XCTAssertEqual(tasks[0].notes, "a long spec")
-        XCTAssertEqual(tasks[0].priority, .urgent)
-        XCTAssertEqual(tasks[0].tags, ["api"])
-        XCTAssertEqual(tasks[0].subtasks.count, 1)
-        // Relationships are rebuilt by name, not by identifier.
-        XCTAssertEqual(tasks[0].assignee?.name, "Priya")
-        XCTAssertEqual(tasks[0].sprint?.name, "Sprint 12")
+    /// Typing "1." and pressing Return starts a list, as in Apple Notes.
+    func testABareFirstMarkerStartsAList() {
+        XCTAssertEqual(next("1."), .continueList("2. "))
+        XCTAssertEqual(next("i."), .continueList("ii. "))
     }
 
-    /// Importing the same file twice must not duplicate anything.
-    func testImportIsIdempotent() throws {
-        let source = try makeContext()
-        seed(source)
-        let data = try Transfer.encode(Transfer.archive(from: source))
-
-        let destination = try makeContext()
-        _ = Transfer.merge(try Transfer.decode(data), into: destination)
-        let second = Transfer.merge(try Transfer.decode(data), into: destination)
-
-        XCTAssertEqual(second.tasks, 0)
-        XCTAssertEqual(second.notes, 0)
-        XCTAssertEqual(second.skipped, 2)
-        XCTAssertEqual(try destination.fetch(FetchDescriptor<TaskItem>()).count, 1)
-        XCTAssertEqual(try destination.fetch(FetchDescriptor<Person>()).count, 1)
+    /// Return on an empty item ends the list instead of adding another.
+    func testAnEmptyItemEndsTheList() {
+        XCTAssertEqual(next("2. "), .endList)
+        XCTAssertEqual(next("ii. "), .endList)
+        XCTAssertEqual(next("- "), .endList)
+        XCTAssertEqual(next("  - "), .endList)
     }
 
-    func testMergeKeepsExistingWork() throws {
-        let destination = try makeContext()
-        TaskEngine.create(QuickParse.parse("Already here"), in: destination)
-
-        let source = try makeContext()
-        seed(source)
-        _ = Transfer.merge(Transfer.archive(from: source), into: destination)
-
-        let titles = try destination.fetch(FetchDescriptor<TaskItem>()).map(\.title)
-        XCTAssertTrue(titles.contains("Already here"), "importing must never drop what's already there")
-        XCTAssertTrue(titles.contains("Ship export"))
+    func testProseIsLeftAlone() {
+        XCTAssertNil(next("1.5 GB free"))
+        XCTAssertNil(next("-"), "a lone dash is a dash")
+        XCTAssertNil(next("-5 degrees"))
+        XCTAssertNil(next("Notes from Tuesday"))
+        XCTAssertNil(next(""))
+        XCTAssertNil(next("video. call"), "words made of v, i, d aren't numerals")
     }
 
-    func testRejectsForeignFiles() {
-        XCTAssertThrowsError(try Transfer.decode(Data("{\"hello\":1}".utf8)))
-        XCTAssertThrowsError(try Transfer.decode(Data("not json".utf8)))
-    }
-
-    func testRejectsNewerFormats() throws {
-        var archive = SlateArchive()
-        archive.version = SlateArchive.currentVersion + 1
-        let data = try Transfer.encode(archive)
-        XCTAssertThrowsError(try Transfer.decode(data)) { error in
-            XCTAssertTrue(error.localizedDescription.contains("newer version"))
-        }
+    /// Return before the marker's end is an ordinary Return.
+    func testMarkerLength() {
+        XCTAssertEqual(ListContinuation.onReturn("12. x")?.markerLength, 4)
+        XCTAssertEqual(ListContinuation.onReturn("  • x")?.markerLength, 4)
+        XCTAssertEqual(ListContinuation.onReturn("1.")?.markerLength, 2)
     }
 }
 
-extension TeamSprintTests {
+// MARK: - Formatting
 
-    /// A person's name is title-cased; a sprint's only gets its first letter
-    /// raised, because `.capitalized` would mangle "API cleanup".
-    func testNameCasingRules() throws {
-        let context = try makeContextForCasing()
-        let sprintTask = TaskEngine.create(QuickParse.parse("A *sprint-12"), in: context)
-        let acronym = TaskEngine.create(QuickParse.parse("B *API-cleanup"), in: context)
-        let person = TaskEngine.create(QuickParse.parse("C +priya-nair"), in: context)
+final class RichTextTests: XCTestCase {
 
-        XCTAssertEqual(sprintTask.sprint?.name, "Sprint 12")
-        XCTAssertEqual(acronym.sprint?.name, "API cleanup")
-        XCTAssertEqual(person.assignee?.name, "Priya Nair")
+    /// Whatever formatting is in the editor comes back the same after saving.
+    func testFormattingSurvivesASaveAndLoad() {
+        let runs = [
+            StyleRun(start: 0, length: 5, bold: true),
+            StyleRun(start: 6, length: 4, italic: true, strike: true, color: "sage"),
+            StyleRun(start: 11, length: 3, underline: true, highlight: "yellow")
+        ]
+        let text = RichText.attributed("Hello there you all", runs: runs)
+        XCTAssertEqual(RichText.runs(in: text), runs)
+        XCTAssertEqual(RichText.decode(RichText.encode(runs)), runs)
     }
 
-    private func makeContextForCasing() throws -> ModelContext {
-        let schema = Schema([TaskItem.self, Subtask.self, Person.self, Sprint.self, Note.self])
-        return ModelContext(try ModelContainer(
-            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)]))
+    func testPlainTextSavesNothing() {
+        XCTAssertTrue(RichText.runs(in: RichText.attributed("just words", runs: [])).isEmpty)
+        XCTAssertNil(RichText.encode([]))
+    }
+
+    /// Two touching runs in the same style are one run.
+    func testAdjacentRunsMerge() {
+        let text = RichText.attributed("abcdef", runs: [StyleRun(start: 0, length: 3, bold: true), StyleRun(start: 3, length: 3, bold: true)])
+        XCTAssertEqual(RichText.runs(in: text), [StyleRun(start: 0, length: 6, bold: true)])
+    }
+
+    /// A run left over from a longer version of the text is clipped, not a crash.
+    func testStaleRunsAreClipped() {
+        let text = RichText.attributed("short", runs: [StyleRun(start: 3, length: 50, bold: true)])
+        XCTAssertEqual(RichText.runs(in: text), [StyleRun(start: 3, length: 2, bold: true)])
     }
 }
 
-// MARK: - Layout
+final class ListStyleTests: XCTestCase {
 
-final class LayoutTests: XCTestCase {
-
-    /// Every pane header, row and footer derives its inset from one constant.
-    /// Notes previously used seven different values in a single view, which is
-    /// what made its columns look ragged.
-    func testGutterIsAShareableConstant() {
-        XCTAssertGreaterThanOrEqual(Theme.gutter, 12)
-        XCTAssertLessThanOrEqual(Theme.gutter, 24)
-        XCTAssertLessThan(Theme.rowInset, Theme.gutter,
-                          "rows sit inside a padded container, so their inset must be smaller")
-    }
-
-    /// The window must not be allowed to shrink below what its panes need, or
-    /// the sidebar collapses into bare badges with the labels clipped off.
-    func testWindowMinimumFitsTheWidestLayout() {
-        let sidebar: CGFloat = 196
-        let windowMinimum: CGFloat = 800
-
-        let notes = sidebar + Theme.listPaneMin + Theme.detailPaneMin
-        let sprints = sidebar + Theme.listPaneMin + Theme.detailPaneMin
-        let project = sidebar + Theme.treePaneMin + Theme.detailPaneMin
-
-        for (name, required) in [("notes", notes), ("sprints", sprints), ("project", project)] {
-            XCTAssertLessThanOrEqual(required, windowMinimum,
-                                     "\(name) needs \(required)pt but the window can shrink to \(windowMinimum)pt")
+    private func applied(_ style: ListKind, _ lines: [String]) -> [String] {
+        zip(lines, ListContinuation.apply(style, to: lines)).map { line, edit in
+            edit.with + String(line.utf16.dropFirst(edit.replace))!
         }
     }
 
-    func testPaneMinimumsLeaveRoomToRead() {
-        XCTAssertGreaterThanOrEqual(Theme.listPaneMin, 180, "a list narrower than this truncates every title")
-        XCTAssertGreaterThanOrEqual(Theme.detailPaneMin, 300, "the detail pane must fit a readable line")
+    func testNumbersSelectedLinesSkippingBlanks() {
+        XCTAssertEqual(applied(.numbered, ["Pending", "", "Done"]), ["1. Pending", "", "2. Done"])
+        XCTAssertEqual(applied(.roman, ["a", "b", "c", "d"]), ["i. a", "ii. b", "iii. c", "iv. d"])
+        XCTAssertEqual(applied(.bulleted, ["a", "  b"]), ["• a", "  • b"])
+    }
+
+    /// Switching style replaces the old markers instead of stacking them.
+    func testRestylingReplacesMarkers() {
+        XCTAssertEqual(applied(.numbered, ["i. a", "ii. b"]), ["1. a", "2. b"])
+        XCTAssertEqual(applied(.dashed, ["1. a", "• b", "plain"]), ["- a", "- b", "- plain"])
+    }
+
+    /// Applying the style a list already has takes it off.
+    func testApplyingTheSameStyleRemovesIt() {
+        XCTAssertEqual(applied(.numbered, ["1. a", "2. b"]), ["a", "b"])
+        XCTAssertEqual(applied(.bulleted, ["• a", "* b"]), ["a", "b"])
+    }
+
+    func testABlankLineStartsAList() {
+        XCTAssertEqual(applied(.numbered, [""]), ["1. "])
+        XCTAssertEqual(applied(.roman, ["  "]), ["  i. "])
     }
 }
 
-// MARK: - Notes as one document
+final class RenumberTests: XCTestCase {
 
-final class NoteDocumentTests: XCTestCase {
-
-    /// The first line is the title, like Apple Notes — there's no separate field.
-    func testFirstLineBecomesTheTitle() {
-        let note = Note()
-        note.apply(text: "Release checklist\nfreeze main\ntag rc1")
-
-        XCTAssertEqual(note.title, "Release checklist")
-        XCTAssertEqual(note.body, "freeze main\ntag rc1")
-        XCTAssertEqual(note.displayTitle, "Release checklist")
-    }
-
-    func testSingleLineNoteIsAllTitle() {
-        let note = Note()
-        note.apply(text: "Call the vendor")
-        XCTAssertEqual(note.title, "Call the vendor")
-        XCTAssertEqual(note.body, "")
-    }
-
-    /// Editing must round-trip: what the editor shows is what it stored.
-    func testTextRoundTrips() {
-        for source in ["One line",
-                       "Title\nbody",
-                       "Title\n\nbody after a blank line",
-                       "",
-                       "Title\nline one\nline two"] {
-            let note = Note()
-            note.apply(text: source)
-            XCTAssertEqual(note.text, source, "round trip failed for \(source.debugDescription)")
+    private func renumbered(_ lines: [String]) -> [String] {
+        var out = lines
+        for e in ListContinuation.renumber(lines) {
+            var u = Array(out[e.line].utf16)
+            u.replaceSubrange(e.offset..<(e.offset + e.length), with: Array(e.with.utf16))
+            out[e.line] = String(decoding: u, as: UTF16.self)
         }
+        return out
     }
 
-    func testHashtagsBecomeTags() {
-        let note = Note()
-        note.apply(text: "Release checklist #release\nblocked by #api work")
-        XCTAssertEqual(note.tags, ["release", "api"])
+    /// The bug: cutting item v left iv, vi.
+    func testCuttingAnItemClosesTheGap() {
+        XCTAssertEqual(renumbered(["i. a", "ii. b", "iii. c", "iv. d", "vi. f"]),
+                       ["i. a", "ii. b", "iii. c", "iv. d", "v. f"])
+        XCTAssertEqual(renumbered(["1. a", "3. c", "4. d"]), ["1. a", "2. c", "3. d"])
     }
 
-    /// "#412" is a PR number in prose, not a tag — same rule as quick capture.
-    func testNumericHashtagsAreIgnored() {
-        let note = Note()
-        note.apply(text: "Review #412 today #review")
-        XCTAssertEqual(note.tags, ["review"])
+    /// Each section keeps its own count; blank and plain lines end a run.
+    func testSeparateListsCountSeparately() {
+        let lines = ["Pending ->", "i. a", "iii. c", "", "In Progress ->", "i. x", "iii. z"]
+        XCTAssertEqual(renumbered(lines), ["Pending ->", "i. a", "ii. c", "", "In Progress ->", "i. x", "ii. z"])
     }
 
-    func testHashtagsAreDeduplicatedAndTrimmed() {
-        let note = Note()
-        note.apply(text: "#api and #API again, plus #api.")
-        XCTAssertEqual(note.tags, ["api"], "punctuation and case shouldn't create duplicates")
+    /// A run counts on from wherever it starts, keeps its style, and leaves
+    /// nested items and other kinds of list alone.
+    func testRunsKeepTheirStartStyleAndNesting() {
+        XCTAssertEqual(renumbered(["5) a", "9) b"]), ["5) a", "6) b"])
+        XCTAssertEqual(renumbered(["I. a", "III. b"]), ["I. a", "II. b"])
+        XCTAssertEqual(renumbered(["1. a", "   i. sub", "   iii. sub", "2. b"]), ["1. a", "   i. sub", "   ii. sub", "2. b"])
+        XCTAssertEqual(renumbered(["1. a", "• b", "1. c"]), ["1. a", "• b", "1. c"])
+        // A sub-list sits inside the outer list without breaking its count.
+        XCTAssertEqual(renumbered(["1. a", "   i. sub", "3. b"]), ["1. a", "   i. sub", "2. b"])
+        XCTAssertEqual(renumbered(["1. a", "   - sub", "3. b"]), ["1. a", "   - sub", "2. b"])
     }
 
-    func testEditingRemovesTagsThatAreGone() {
-        let note = Note()
-        note.apply(text: "Plan #api")
-        XCTAssertEqual(note.tags, ["api"])
-        note.apply(text: "Plan")
-        XCTAssertTrue(note.tags.isEmpty)
-    }
-}
-
-extension LayoutTests {
-
-    /// The bug: at 200pt the tree row's badges had nowhere to go and SwiftUI
-    /// wrapped them one character per line ("1 4 b e l o w" stacked vertically).
-    /// Fixed elements plus a readable subject must fit inside the pane minimum.
-    func testTreeRowFitsItsPaneAtTheNarrowestWidth() {
-        // Compact row: chevron, type pill, count badge, status dot, info button.
-        let chevron: CGFloat = 12
-        let typePill: CGFloat = 54
-        let countBadge: CGFloat = 30
-        let statusDot: CGFloat = 7
-        let infoButton: CGFloat = 18
-        let gaps: CGFloat = 6 * 5
-        let rowPadding: CGFloat = 12
-        let readableSubject: CGFloat = 90
-
-        let required = chevron + typePill + countBadge + statusDot + infoButton
-                     + gaps + rowPadding + readableSubject
-
-        XCTAssertLessThanOrEqual(required, Theme.treePaneMin,
-            "a compact tree row needs \(required)pt but the pane can shrink to \(Theme.treePaneMin)pt")
-    }
-
-    /// The full row only appears above the compact threshold, so it gets to
-    /// assume the extra width for the status label and the id.
-    func testFullTreeRowFitsAboveTheCompactThreshold() {
-        let compactThreshold: CGFloat = 340
-        let statusPill: CGFloat = 78
-        let idLabel: CGFloat = 44
-        let compactRowFixed: CGFloat = 12 + 54 + 30 + 18 + 30 + 12
-
-        XCTAssertLessThanOrEqual(compactRowFixed + statusPill + idLabel + 90, compactThreshold + 40,
-            "the full row must fit shortly after the compact threshold, not far beyond it")
+    func testCorrectListsAreLeftAlone() {
+        XCTAssertTrue(ListContinuation.renumber(["1. a", "2. b", "", "i. x", "ii. y", "- z"]).isEmpty)
+        XCTAssertTrue(ListContinuation.renumber(["1.5 GB", "3.5 GB"]).isEmpty)
     }
 }
 
-extension LayoutTests {
+final class LinkTests: XCTestCase {
 
-    /// Heading text and row text must share an origin. A heading at the
-    /// container's gutter sits 8pt left of row text, which is inset again
-    /// inside its own row — that mismatch is what reads as "misaligned".
-    func testHeadingsShareAnOriginWithRowText() {
-        let headingOrigin = Theme.gutter + Theme.rowInset
-        let rowTextOrigin = Theme.gutter + Theme.rowInset
-        XCTAssertEqual(headingOrigin, rowTextOrigin)
-        XCTAssertEqual(Theme.textInset, headingOrigin)
+    /// The case from the task list: the URL is the link, the " -> title" isn't.
+    func testFindsTheURLAndStopsAtTheSpace() {
+        let line = "i. https://openproject.livekeeping.com/projects/pro-slash-pro-plus/work_packages/12421/activity -> New Quotation Screen"
+        let links = RichText.links(in: line)
+        XCTAssertEqual(links.count, 1)
+        XCTAssertEqual((line as NSString).substring(with: links[0].range),
+                       "https://openproject.livekeeping.com/projects/pro-slash-pro-plus/work_packages/12421/activity")
+        XCTAssertEqual(links[0].url.host, "openproject.livekeeping.com")
     }
 
-    func testSpacingScaleIsOrdered() {
-        XCTAssertLessThan(Theme.rowInset, Theme.cardPadding + 1)
-        XCTAssertLessThan(Theme.cardPadding, Theme.gutter)
-        XCTAssertLessThan(Theme.gutter, Theme.textInset)
+    func testFindsEveryLinkAndBareDomains() {
+        let text = "Figma: https://www.figma.com/design/abc\nKibana: kibana.livekeeping.com/app"
+        let urls = RichText.links(in: text).map(\.url.host)
+        XCTAssertEqual(urls, ["www.figma.com", "kibana.livekeeping.com"])
+    }
+
+    /// Only web links: an email address or plain prose isn't a link.
+    func testIgnoresProseAndEmail() {
+        XCTAssertTrue(RichText.links(in: "Remote Config -> d8935b4b4c2fbc9").isEmpty)
+        XCTAssertTrue(RichText.links(in: "mail priya@kiteworks.in about it").isEmpty)
     }
 }
