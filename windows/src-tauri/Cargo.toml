@@ -1,0 +1,17 @@
+[package]
+name = "slate"
+version = "1.0.0"
+description = "A warm, quiet notes app"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "s"
+codegen-units = 1
